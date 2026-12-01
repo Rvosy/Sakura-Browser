@@ -1,0 +1,17 @@
+api: 4
+id: sakura.browser
+name: Sakura 浏览器
+author: Sakura
+description: 让当前角色在前台浏览器中搜索、阅读和操作网页，随时可以接管。
+version: 0.1.0
+entry: plugin:SakuraBrowserPlugin
+enabled: false
+priority: 45
+provides: []
+requires:
+  - sakura.host.tools
+  - sakura.host.settings
+  - sakura.host.artifacts
+  - sakura.host.character
+  - sakura.host.logging
+presentation: {kind: extension, category: tools, icon: globe}
