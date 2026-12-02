@@ -23,7 +23,7 @@ TOOLS = [
     ("open", "navigate", "在前台打开 HTTP(S) 网址并返回页面快照。", {"url": STRING}, ["url"]),
     ("search", "search", "在前台搜索关键词并返回结果快照，默认使用必应。",
      {"query": STRING, "engine": choice("bing", "baidu", "google")}, ["query"]),
-    ("snapshot", "snapshot", "读取当前页面正文摘要、标签页和可交互元素编号。", {}, []),
+    ("snapshot", "snapshot", "读取当前视口的文字摘要和可操作元素。", {}, []),
     ("click", "interact", "默认单击，double_click 双击，hover 悬停展开菜单。传 ref 或视口坐标 x、y。可传 label 展示目标名称。",
      {"ref": REF, "x": NUMBER, "y": NUMBER, "label": LABEL, "action": choice("click", "double_click", "hover")}, []),
     ("type", "interact", "点击 ref 输入文字，默认保留原文且不回车。下拉框按 text 匹配选项名称或值，可传 label 展示控件名称。",

@@ -20,17 +20,56 @@ function hitPoint(el, r) {
 }
 """
 
-SCAN = """() => {
+SCAN = """({firstRef, reading}) => {
 """ + _HIT_POINT + r"""
   const roles = ['button','link','textbox','searchbox','tab','menuitem','checkbox','radio','combobox'];
   const selector = ['a[href]','button','input','textarea','select','summary','[contenteditable=true]',
                     ...roles.map(role => '[role="'+role+'"]')].join(',');
   const refs = window.__sakuraRefMap = new Map();
   const lines = [];
-  function scan(root) {
-    for (const el of root.querySelectorAll('*')) {
+  const readingPoints = new Map();
+  const peripheral = 'aside,nav,[role=navigation],[role=complementary],button,[role=button]';
+  let preview = '';
+  const range = document.createRange();
+  function appendText(node, parent, start, end, collectPoints) {
+    range.setStart(node, start);
+    range.setEnd(node, end);
+    const r = range.getBoundingClientRect();
+    if (!r.width || !r.height || r.right <= 0 || r.left >= innerWidth ||
+        r.bottom <= 0 || r.top >= innerHeight) return;
+    // A long paragraph can start several screens above the current viewport.
+    if (end - start > 48 && (r.top < 0 || r.bottom > innerHeight || r.left < 0 || r.right > innerWidth)) {
+      const middle = start + Math.floor((end - start) / 2);
+      appendText(node, parent, start, middle, collectPoints);
+      if (preview.length < 600) appendText(node, parent, middle, end, collectPoints);
+      return;
+    }
+    if (!parent.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})) return;
+    let point;
+    for (const rect of range.getClientRects()) {
+      point = hitPoint(parent, rect);
+      if (point) break;
+    }
+    if (!point) return;
+    if (collectPoints && !parent.closest(peripheral))
+      readingPoints.set(parent, point);
+    preview += node.data.slice(start, end).replace(/\s+/g,' ').slice(0, 600-preview.length);
+  }
+  function scan(root, collectPoints) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+      if (el.nodeType === Node.TEXT_NODE) {
+        const parent = el.parentElement || root.host;
+        if (preview.length < 600 && el.data.trim() && parent &&
+            !parent.matches('script,style,noscript,title,textarea,option')) {
+          const before = preview.length;
+          appendText(el, parent, 0, el.length, collectPoints);
+          if (preview.length > before && preview.length < 600) preview += ' ';
+        }
+        continue;
+      }
       if (el.hasAttribute('data-sakura-browser')) continue;
-      if (el.shadowRoot) scan(el.shadowRoot);
+      if (el.shadowRoot) scan(el.shadowRoot, collectPoints && !el.closest(peripheral));
       if (!el.matches(selector) || el.matches(':disabled,[aria-disabled=true],input[type=password]')) continue;
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height || r.right <= 0 || r.left >= innerWidth ||
@@ -45,7 +84,7 @@ SCAN = """() => {
         .map(id => root.getElementById(id)?.textContent).filter(Boolean).join(' ');
       const label = labelledBy || el.getAttribute('aria-label') || el.labels?.[0]?.innerText ||
         (el.localName !== 'select' && el.innerText) || el.placeholder || el.title || (role === 'button' && el.value) || el.name || '';
-      const ref = 'e'+(refs.size+1);
+      const ref = 'e'+(firstRef+refs.size);
       refs.set(ref,el);
       const details = ['['+ref+']', role, JSON.stringify(label.replace(/\s+/g,' ').trim().slice(0,100))];
       if (el.matches('input,textarea') && el.value) details.push('value='+JSON.stringify(el.value.slice(0,100)));
@@ -58,16 +97,17 @@ SCAN = """() => {
       lines.push(details.join(' '));
     }
   }
-  scan(document);
+  scan(document, reading);
+  if (reading) window.__sakuraBrowserOverlay.read(Array.from(readingPoints.values()));
   const max = document.documentElement.scrollHeight - innerHeight;
   return {title:document.title,url:location.href,progress:max>0?Math.round(scrollY/max*100):0,
-          preview:(document.body?.innerText || '').replace(/\s+/g,' ').trim().slice(0,600),lines};
+          preview:preview.trim(),lines};
 }"""
 
 TARGET = """async ({ref,scroll,smooth}) => {
 """ + _HIT_POINT + r"""
   const el = window.__sakuraRefMap?.get(ref);
-  if (!el?.isConnected) throw new Error('页面元素已变化，请重新获取快照：'+ref);
+  if (!el?.isConnected) return {error:'页面元素已变化：'+ref};
   let r = el.getBoundingClientRect();
   if (scroll && !hitPoint(el,r)) {
     el.scrollIntoView({block:'center',inline:'nearest',behavior:smooth?'smooth':'instant'});
@@ -81,13 +121,12 @@ TARGET = """async ({ref,scroll,smooth}) => {
   }
   const point = hitPoint(el,r);
   if (!point && !window.__sakuraBrowserOverlay.isTakenOver())
-    throw new Error('元素当前不可点击，请重新获取快照：'+ref);
+    return {error:'元素当前不可点击：'+ref};
   return {...point,left:r.left,top:r.top,width:r.width,height:r.height};
 }"""
 
 
-def snapshot(page, tabs):
-    data = page.evaluate(SCAN)
+def format_snapshot(data, tabs):
     return "\n".join([
         f"{data['title']}  {data['url']}", "标签页（从 0 开始） " + " | ".join(tabs),
         f"滚动 {data['progress']}%  {data['preview']}", *data["lines"],

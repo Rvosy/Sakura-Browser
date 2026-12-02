@@ -6,25 +6,21 @@
   const root = host.attachShadow({mode: "open"});
   root.innerHTML = `
     <style>
-      .stage { --primary:#c65884; --accent:#ed97b3; --bubbleBackground:#fff7fb;
-        --text:#3e2634; --border:#e4becf; position:absolute; inset:0;
-        opacity:0; visibility:hidden; transition:opacity .25s, visibility 0s .25s;
+      .stage { --primary:Highlight; --accent:var(--primary); --bubbleBackground:Canvas;
+        --text:CanvasText; --border:var(--primary); position:absolute; inset:0;
         font:500 13px/1.4 "DM Sans",system-ui,sans-serif; color:var(--text); pointer-events:none }
-      .stage.active,.stage.paused { opacity:1; visibility:visible; transition-delay:0s }
-      .glow { position:absolute; inset:0; opacity:0; transition:opacity .45s;
-        box-shadow:inset 0 0 2px var(--accent),
-          inset 5px 0 23px -6px color-mix(in srgb,var(--accent) 44%,transparent),
+      .glow { position:absolute; inset:0;
+        box-shadow:inset 0 0 2px var(--primary),
+          inset 0 5px 23px -6px color-mix(in srgb,var(--primary) 44%,transparent),
+          inset 0 -5px 23px -6px color-mix(in srgb,var(--primary) 44%,transparent),
+          inset 5px 0 23px -6px color-mix(in srgb,var(--primary) 44%,transparent),
           inset -5px 0 23px -6px color-mix(in srgb,var(--primary) 44%,transparent) }
-      .active .glow { animation:breathe 2.2s ease-in-out infinite alternate; opacity:1 }
       @keyframes breathe { to { opacity:.5 } }
-      .cursor { position:absolute; top:0; left:0; opacity:0; transition:opacity .2s; will-change:transform }
-      .active .cursor { opacity:1 }
-      svg { display:block; width:24px; height:30px; filter:drop-shadow(0 2px 3px #0004);
-        transform-origin:2px 2px; transition:transform 100ms }
-      .pressed svg { transform:scale(.82) }
+      .cursor { position:absolute; top:0; left:0; will-change:transform }
+      svg { display:block; transform-origin:2px 2px; transform:rotate(-42deg); width:20px; height:24px; filter:drop-shadow(0 1px 1px #0004) }
       .name { padding:2px 7px; border-radius:7px; background:color-mix(in srgb,var(--primary) 62%,#352433); color:white;
         font-size:11px; box-shadow:0 2px 6px #0002; white-space:nowrap }
-      .name { position:absolute; left:17px; top:21px }
+      .name { position:absolute; left:14px; top:18px }
       .target { position:absolute; border:2px solid var(--accent); border-radius:8px;
         box-shadow:0 0 0 3px color-mix(in srgb,var(--primary) 17%,transparent); box-sizing:border-box }
       .ripple { position:absolute; width:14px; height:14px; border:2px solid var(--primary);
@@ -35,21 +31,22 @@
         max-width:calc(100% - 32px); box-sizing:border-box; border:1px solid var(--border);
         background:color-mix(in srgb,var(--bubbleBackground) 88%,transparent); backdrop-filter:blur(16px);
         border-radius:24px; padding:5px 6px 5px 13px; box-shadow:0 4px 20px #28112224 }
+      .quiet:not(.paused) .capsule { display:none }
       .dot { flex:none; width:7px; height:7px; border-radius:50%; background:var(--primary) }
       .active .dot { box-shadow:0 0 6px var(--accent); animation:breathe 1s infinite alternate }
       .status { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-      button { pointer-events:none; flex:none; cursor:pointer; font:inherit; font-size:12px; font-weight:600;
+      button { pointer-events:auto; flex:none; cursor:pointer; font:inherit; font-size:12px; font-weight:600;
         border:0; border-radius:18px; padding:5px 10px; color:var(--text);
         background:color-mix(in srgb,var(--accent) 26%,var(--bubbleBackground)) }
-      .active button,.paused button { pointer-events:auto }
       button:hover { background:color-mix(in srgb,var(--accent) 45%,var(--bubbleBackground)) }
       .paused .dot { background:var(--border) }
       .paused .status { white-space:normal; overflow-wrap:anywhere }
-      .quiet .glow,.quiet .cursor,.quiet .target,.quiet .ripple,.paused .cursor,.paused .target { display:none }
+      .quiet .glow,.quiet .cursor,.quiet .target,.quiet .ripple,.stage:not(.active) .target { display:none }
     </style>
     <div class="stage"><div class="glow"></div><div class="target" hidden></div>
-      <div class="cursor"><svg viewBox="0 0 24 30" aria-hidden="true">
-        <path d="M2 2L21 16.5L12 17.5L8 26Z" fill="var(--primary)" stroke="white" stroke-width="1.8" stroke-linejoin="round"/>
+      <div class="cursor"><svg viewBox="0 0 20 24" aria-hidden="true">
+        <path d="M1.4 4.2C1.4 1.1 3.1 .5 5.2 2.6L14.6 11.7C16.7 13.7 15.9 15 13.6 15.6L10.1 16.5C9.1 16.8 8.5 17.1 7.6 17.8L5 19.7C2.9 21.3 1.4 20.5 1.4 17.9Z"
+          fill="var(--primary)" stroke="var(--bubbleBackground)" stroke-width="1.2" stroke-linejoin="round"/>
       </svg><span class="name"></span></div>
       <div class="capsule"><span class="dot"></span><span class="status"></span><button type="button">我来接管</button></div>
     </div>`;
@@ -57,15 +54,63 @@
   const stage = find(".stage"), cursor = find(".cursor"), target = find(".target");
   const status = find(".status"), button = find("button");
   let name = "Sakura", paused = false, reason = "", activity = "", idleTimer, badges;
+  let mounted = false;
+  const mountObserver = new MutationObserver(mount);
+
+  function mount() {
+    if (!mounted || host.isConnected) return;
+    mountObserver.disconnect();
+    if (document.documentElement) {
+      document.documentElement.append(host);
+      mountObserver.observe(document.documentElement, {childList:true});
+    }
+    mountObserver.observe(document, {childList:true});
+  }
+
+  let readingAnimation, lastPosition;
+
+  function stopReading() {
+    if (!readingAnimation) return;
+    cursor.style.transform = getComputedStyle(cursor).transform;
+    readingAnimation.cancel();
+    readingAnimation = null;
+  }
+
+  function read(points) {
+    if (!points.length || readingAnimation || paused || document.hidden ||
+        stage.classList.contains("quiet") || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const random = (min, max) => min + Math.random() * (max - min);
+    const start = new DOMMatrix(getComputedStyle(cursor).transform);
+    let x = start.m41 + 2, y = start.m42 + 2, elapsed = 0;
+    const frames = [];
+    function frame() {
+      frames.push({transform:`translate3d(${x-2}px,${y-2}px,0)`, offset:elapsed, easing:"ease-in-out"});
+    }
+    frame();
+    const count = Math.min(points.length, Math.floor(random(1, 4)));
+    for (let i = 0; i < count; i++) {
+      const [next] = points.splice(Math.floor(Math.random() * points.length), 1);
+      elapsed += random(220, 440) + Math.min(500, Math.hypot(next.x-x, next.y-y) * .45);
+      x = next.x;
+      y = next.y;
+      frame();
+      if (i + 1 < count) {
+        elapsed += random(650, 2300);
+        frame();
+      }
+    }
+    for (const frame of frames) frame.offset /= elapsed;
+    readingAnimation = cursor.animate(frames, {delay:random(350, 1600), duration:elapsed, fill:"both"});
+  }
 
   function render() {
     stage.classList.toggle("paused", paused);
     stage.classList.toggle("active", !!activity && !paused);
     button.textContent = paused ? "交还给角色" : "我来接管";
-    button.tabIndex = paused || activity ? 0 : -1;
+    button.tabIndex = 0;
     status.textContent = paused
       ? (reason ? name + " · " + reason : "已由你接管 · 完成后可交还角色")
-      : name + " · " + (activity || "待命");
+      : name + " · " + (activity || "正在使用浏览器");
     status.title = paused ? reason : status.textContent;
   }
   function idle() {
@@ -75,6 +120,7 @@
   }
   function handover(value, message = "") {
     if (!value && root.activeElement === button) button.blur();
+    stopReading();
     paused = value;
     reason = message;
     idle();
@@ -87,9 +133,25 @@
       window.__sakuraBrowserPause();
     }
   });
+  function onVisibilityChange() {
+    if (document.hidden) stopReading();
+    else api.refresh();
+  }
   const api = {
-    configure({displayName, themeTokens, show_overlay}) {
-      if (!host.isConnected && document.documentElement) document.documentElement.append(host);
+    async refresh() {
+      const state = await window.__sakuraBrowserState();
+      if (!state || window.__sakuraBrowserOverlay !== api) return;
+      api.configure(state);
+      if (state.paused || paused) handover(Boolean(state.paused), state.reason);
+    },
+    configure({displayName, themeTokens, show_overlay, pace, position, paused: userControl, reason: why}) {
+      paused = Boolean(userControl);
+      reason = why || "";
+      if (paused || !show_overlay || pace === "instant") stopReading();
+      if (!lastPosition || position[0] !== lastPosition[0] || position[1] !== lastPosition[1]) {
+        api.move(...position);
+        lastPosition = position;
+      }
       name = displayName || "Sakura";
       find(".name").textContent = name;
       for (const key of ["primary","accent","bubbleBackground","text","border"]) {
@@ -97,14 +159,20 @@
       }
       stage.classList.toggle("quiet", !show_overlay);
       render();
+      mounted = true;
+      mount();
     },
     isTakenOver: () => paused,
+    read,
     handover,
     activity(text) {
+      stopReading();
       clearTimeout(idleTimer);
       if (activity !== text) target.hidden = true;
       activity = text;
       render();
+      const m = new DOMMatrix(cursor.style.transform);
+      return [m.m41 + 2, m.m42 + 2];
     },
     finish() { clearTimeout(idleTimer); idleTimer = setTimeout(idle, 1200); },
     move(x,y) { cursor.style.transform = `translate3d(${x-2}px,${y-2}px,0)`; },
@@ -113,8 +181,6 @@
       target.hidden = false;
     },
     click(x,y) {
-      cursor.classList.add("pressed");
-      setTimeout(() => cursor.classList.remove("pressed"), 135);
       const wave = document.createElement("div");
       wave.className = "ripple";
       Object.assign(wave.style,{left:x+"px",top:y+"px"});
@@ -145,6 +211,11 @@
     },
     dispose() {
       clearTimeout(idleTimer);
+      stopReading();
+      mounted = false;
+      mountObserver.disconnect();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      document.removeEventListener("scroll", stopReading, true);
       host.remove();
       badges?.remove();
       delete window.__sakuraBrowserOverlay;
@@ -152,4 +223,6 @@
     },
   };
   window.__sakuraBrowserOverlay = api;
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  document.addEventListener("scroll", stopReading, true);
 })

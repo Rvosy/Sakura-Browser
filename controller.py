@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import queue
 import random
@@ -14,23 +15,13 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 if __package__:
-    from .snapshot import SCAN, TARGET, snapshot
+    from .snapshot import SCAN, TARGET, format_snapshot
 else:
-    from snapshot import SCAN, TARGET, snapshot
+    from snapshot import SCAN, TARGET, format_snapshot
 
 
 OVERLAY = Path(__file__).with_name("overlay.js").read_text(encoding="utf-8")
-BOOT = """
-if (window === window.top) {
-  const overlay = window.__sakuraBrowserOverlay;
-  window.__sakuraBrowserState().then(state => {
-    if (window.__sakuraBrowserOverlay === overlay) {
-      overlay.configure(state);
-      if (state.paused) overlay.handover(true,state.reason);
-    }
-  });
-}
-"""
+
 SEARCH = {"bing": ("https://www.bing.com/search", "q"),
           "baidu": ("https://www.baidu.com/s", "wd"),
           "google": ("https://www.google.com/search", "q")}
@@ -72,18 +63,24 @@ class TakenOver(Exception):
     pass
 
 
+class TargetUnavailable(Exception):
+    pass
+
+
 class BrowserController:
     def __init__(self, profile, config, presentation):
         self.profile = Path(profile)
         self.config = dict(config)
         self.presentation = presentation
         self.driver = self.context = self.page = None
+        self.preload = self.preload_state = None
         self.attached = False
         self.paused = False
         self.reason = ""
         self.handover_changed = False
         self.resume_token = secrets.token_hex(16)
         self.position = (24, 24)
+        self.next_ref = 1
         self.tasks = queue.Queue()
         self.lock = threading.Lock()
         self.closed = False
@@ -136,7 +133,21 @@ class BrowserController:
         return {"displayName": self.presentation.get("displayName"),
                 "themeTokens": self.presentation.get("themeTokens"),
                 "show_overlay": self.config.get("show_overlay", True),
+                "pace": self.config.get("pace", "natural"),
+                "position": self.position,
                 "paused": self.paused, "reason": self.reason}
+
+    def _prepare_navigation(self):
+        state = self._state()
+        if state == self.preload_state:
+            return
+        script = (OVERLAY + "(" + json.dumps(self.resume_token) + ");" +
+                  "if (window === window.top) window.__sakuraBrowserOverlay.configure(" +
+                  json.dumps(state) + ");")
+        replacement = self.context.add_init_script(script=script)
+        if self.preload:
+            self.preload.close()
+        self.preload, self.preload_state = replacement, state
 
     def _sync(self, page, *, handover=False):
         page.evaluate(OVERLAY, self.resume_token)
@@ -153,6 +164,8 @@ class BrowserController:
         self.presentation = presentation
         if self.page and not self.page.is_closed():
             self._sync(self.page)
+        if self.context:
+            self._prepare_navigation()
 
     def configure(self, values):
         if any(self.config.get(key) != values.get(key) for key in ("browser_channel", "cdp_url")):
@@ -160,16 +173,18 @@ class BrowserController:
         self.config = dict(values)
         if self.page and not self.page.is_closed():
             self._sync(self.page)
+        if self.context:
+            self._prepare_navigation()
         return "applied"
 
     def _select(self, page):
         self.page = page
-        self.position = (24, 24)
 
     def _sync_handover(self):
         from playwright.sync_api import Error
 
         self.handover_changed = False
+        self._prepare_navigation()
         for tab in self.context.pages:
             # Navigating tabs read the latest state on document initialization.
             with suppress(Error):
@@ -194,7 +209,7 @@ class BrowserController:
         for candidate in candidates:
             try:
                 return chromium.launch_persistent_context(user_data_dir=str(self.profile), channel=candidate,
-                                                          headless=False, no_viewport=True)
+                                                          headless=False, no_viewport=True, chromium_sandbox=True)
             except Error as error:
                 failures.append(f"{candidate or 'Chromium'}: {error}")
                 if candidate == candidates[-1]:
@@ -222,7 +237,7 @@ class BrowserController:
                 self.context.expose_binding("__sakuraBrowserResume", self._resume)
                 self.context.expose_binding("__sakuraBrowserState", lambda source: (
                     self._state() if source["frame"] == source["page"].main_frame else None))
-                self.context.add_init_script(script=OVERLAY + f'("{self.resume_token}");' + BOOT)
+                self._prepare_navigation()
                 self.context.on("page", self._select)
             except BaseException:
                 self.disconnect()
@@ -236,21 +251,28 @@ class BrowserController:
     def disconnect(self):
         try:
             if self.context:
+                from playwright.sync_api import Error
                 if self.attached:
-                    from playwright.sync_api import Error
+                    if self.preload and self.context.browser.is_connected():
+                        self.preload.close()
                     for page in self.context.pages:
                         try:
                             page.evaluate("window.__sakuraBrowserOverlay?.dispose()")
                         except Error:
                             pass  # A closing/navigating user tab needs no overlay cleanup.
                 else:
-                    self.context.close()
+                    try:
+                        self.context.close()
+                    except Error as error:
+                        if type(error).__name__ != "TargetClosedError" and "Target page, context or browser has been closed" not in error.message:
+                            raise
         finally:
             try:
                 if self.driver:
                     self.driver.stop()
             finally:
                 self.driver = self.context = self.page = None
+                self.preload = self.preload_state = None
                 self.handover_changed = False
                 self.attached = False
 
@@ -278,12 +300,18 @@ class BrowserController:
             self._overlay(page, "move", px, py)
             self.position = (px, py)
 
+    def _target(self, page, options):
+        box = page.evaluate(TARGET, options)
+        self._check(page)
+        if "error" in box:
+            raise TargetUnavailable(box["error"])
+        return box
+
     def _click(self, page, args, action="click"):
         ref = args.get("ref", "").removeprefix("@")
         if ref:
             options = {"ref": ref, "scroll": True, "smooth": self.config.get("pace") != "instant"}
-            box = page.evaluate(TARGET, options)
-            self._check(page)
+            box = self._target(page, options)
             self._overlay(page, "highlight", box)
             x, y = box["x"], box["y"]
         else:
@@ -297,14 +325,14 @@ class BrowserController:
         if pace != "instant":
             page.wait_for_timeout(35 if pace == "fast" else random.uniform(80, 110))
         if ref:
-            box = page.evaluate(TARGET, {**options, "scroll": False})
-            self._check(page)
+            box = self._target(page, {**options, "scroll": False})
             x, y = box["x"], box["y"]
             if self.position != (x, y):
                 self._move(page, x, y)
         self._check(page)
         count = {"click": 1, "double_click": 2}[action]
         self._overlay(page, "click", x, y)
+        self._prepare_navigation()
         page.mouse.click(x, y, click_count=count)
         self.position = (x, y)
 
@@ -399,6 +427,7 @@ class BrowserController:
                 page.close()
                 page = self.page if not self.page.is_closed() else self.context.pages[-1]
             self._select(page)
+            self._sync(page)
             page.bring_to_front()
         else:
             {"back": page.go_back, "forward": page.go_forward,
@@ -421,9 +450,11 @@ class BrowserController:
             return {"pausedForUser": self.paused, "reason": self.reason}
         from playwright.sync_api import Error
         origin = page
+        origin_url = page.url
         caption = ""
         try:
             self._check(page)
+            self._prepare_navigation()
             if tool == "screenshot":
                 return self._capture(page, **args)
             if tool != "snapshot":
@@ -437,7 +468,7 @@ class BrowserController:
                 if tool == "page" and action == "press_key":
                     verb, label = "正在按键", args.get("key")
                 caption = verb + (f"「{label}」" if label else "") + "…"
-                self._overlay(page, "activity", caption)
+                self.position = tuple(self._overlay(page, "activity", caption))
                 self._check(page)
                 if tool in ("open", "search"):
                     if tool == "search":
@@ -464,8 +495,14 @@ class BrowserController:
                 page.bring_to_front()
             if caption:
                 self._overlay(page, "activity", caption)
-            tabs = [f"{i}{'*' if tab == page else ''} {tab.title()} ({tab.url})" for i, tab in enumerate(self.context.pages)]
-            return {"snapshot": snapshot(page, tabs)}
+            reading = self.config.get("pace") != "instant" and (
+                tool in ("snapshot", "open", "search", "scroll") or page != origin or page.url != origin_url
+                or (tool == "page" and args.get("action") in ("back", "forward", "reload", "switch_tab", "new_tab"))
+            )
+            return {"snapshot": self._snapshot(page, reading=reading)}
+        except TargetUnavailable as error:
+            return {"isError": True, "reasonCode": "BROWSER_TARGET_UNAVAILABLE",
+                    "error": f"{error}。请从当前快照重新选择目标。", "snapshot": self._snapshot(self.page)}
         except TakenOver:
             return self._paused_result()
         finally:
@@ -474,9 +511,15 @@ class BrowserController:
                     with suppress(Error):
                         tab.evaluate("window.__sakuraBrowserOverlay?.finish()")
 
+    def _snapshot(self, page, *, reading=False):
+        data = page.evaluate(SCAN, {"firstRef": self.next_ref, "reading": reading})
+        self.next_ref += len(data["lines"])
+        tabs = [f"{i}{'*' if tab == page else ''} {tab.title()} ({tab.url})" for i, tab in enumerate(self.context.pages)]
+        return format_snapshot(data, tabs)
+
     def _capture(self, page, path, full_page=False, annotate=False):
         if annotate and not page.evaluate("!!window.__sakuraRefMap"):
-            page.evaluate(SCAN)
+            self._snapshot(page)
         try:
             self._overlay(page, "setVisibleForCapture", False)
             if annotate:
